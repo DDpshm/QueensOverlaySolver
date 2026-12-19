@@ -2,9 +2,11 @@ package com.example.queenssolver
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** 스크린샷에서 퀸즈 격자(칸 수, 위치, 색 구역)를 읽어낸다. */
 object GridAnalyzer {
@@ -40,8 +42,8 @@ object GridAnalyzer {
         }
         if (roi.width() < 200 || roi.height() < 200) fail("격자 영역이 너무 작아요. 영역을 다시 지정해보세요")
 
-        val ax = fitAxis(lumaProfile(px, w, roi, true)) ?: fail("세로 격자선을 찾지 못했어요")
-        val ay = fitAxis(lumaProfile(px, w, roi, false)) ?: fail("가로 격자선을 찾지 못했어요")
+        val ax = fitAxis(meanProfile(px, w, roi, true)) ?: fail("세로 격자선을 찾지 못했어요")
+        val ay = fitAxis(meanProfile(px, w, roi, false)) ?: fail("가로 격자선을 찾지 못했어요")
         if (ax.n != ay.n) fail("칸 수가 가로 ${ax.n}, 세로 ${ay.n}로 다르게 읽혔어요. 영역을 다시 지정해보세요")
         val n = ax.n
 
@@ -113,36 +115,69 @@ object GridAnalyzer {
         return intArrayOf(rs[m], gs[m], bs[m])
     }
 
-    /** ROI 안에서 축 방향으로 평균 밝기 프로파일을 만든다. 격자선은 어두운 골짜기로 나타난다. */
-    private fun lumaProfile(px: IntArray, w: Int, roi: Rect, alongX: Boolean): DoubleArray {
+    /** ROI 안에서 축 방향 위치별 평균 색(R,G,B)을 만든다. */
+    private fun meanProfile(px: IntArray, w: Int, roi: Rect, alongX: Boolean): Array<DoubleArray> {
         val len = if (alongX) roi.width() else roi.height()
         val cross = if (alongX) roi.height() else roi.width()
-        val out = DoubleArray(len)
+        val out = Array(3) { DoubleArray(len) }
         for (i in 0 until len) {
-            var sum = 0L
+            var sr = 0L
+            var sg = 0L
+            var sb = 0L
             for (j in 0 until cross) {
                 val x = if (alongX) roi.left + i else roi.left + j
                 val y = if (alongX) roi.top + j else roi.top + i
-                sum += luma(px[y * w + x])
+                val p = px[y * w + x]
+                sr += red(p); sg += green(p); sb += blue(p)
             }
-            out[i] = sum.toDouble() / cross
+            out[0][i] = sr.toDouble() / cross
+            out[1][i] = sg.toDouble() / cross
+            out[2][i] = sb.toDouble() / cross
         }
         return out
     }
 
-    /** 어두운 골짜기(=격자선)들을 찾아 칸 수 N, 첫 선 위치, 간격을 구한다. */
-    private fun fitAxis(prof: DoubleArray): Axis? {
-        val len = prof.size
-        val median = prof.sortedArray()[len / 2]
-        val thr = median * 0.78
+    /**
+     * 격자선(검정/흰색/회색 무엇이든)을 '양옆 이웃과 같은 방향으로 튀는 얇은 띠'로 찾는다.
+     * 칸 경계(색이 계단식으로 바뀌는 곳)는 한쪽 이웃과는 같은 색이라 점수가 0에 가깝다.
+     */
+    private fun fitAxis(prof: Array<DoubleArray>): Axis? {
+        val len = prof[0].size
+        val w = max(8, len / 60)
+        val score = DoubleArray(len)
+        for (x in w until len - w) {
+            var na = 0.0
+            var nb = 0.0
+            var dot = 0.0
+            for (c in 0 until 3) {
+                val a = prof[c][x] - prof[c][x - w]
+                val b = prof[c][x] - prof[c][x + w]
+                na += a * a
+                nb += b * b
+                dot += a * b
+            }
+            score[x] = if (dot > 0) min(sqrt(na), sqrt(nb)) else 0.0
+        }
+        for (thr in doubleArrayOf(40.0, 28.0, 18.0)) {
+            val axis = tryFit(score, thr, w, len)
+            if (axis != null) return axis
+        }
+        return null
+    }
 
+    private fun tryFit(score: DoubleArray, thr: Double, merge: Int, len: Int): Axis? {
         val centers = ArrayList<Double>()
         var i = 0
         while (i < len) {
-            if (prof[i] < thr) {
+            if (score[i] >= thr) {
                 var j = i
-                while (j + 1 < len && prof[j + 1] < thr) j++
-                centers.add((i + j) / 2.0)
+                while (j + 1 < len && score[j + 1] >= thr) j++
+                val c = (i + j) / 2.0
+                if (centers.isNotEmpty() && c - centers[centers.size - 1] < merge) {
+                    centers[centers.size - 1] = (centers[centers.size - 1] + c) / 2.0
+                } else {
+                    centers.add(c)
+                }
                 i = j + 1
             } else {
                 i++
@@ -173,7 +208,12 @@ object GridAnalyzer {
         }
         if (den == 0.0) return null
         val slope = num / den
-        return Axis(n, mc - slope * mi, slope)
+        val origin = mc - slope * mi
+
+        // 검증: 선이 충분히 많이 잡혔고 등간격에 가까워야 함
+        val res = pts.sumOf { abs(it.second - (origin + slope * it.first)) } / m
+        if (pts.size < max(2, ((n - 1) * 0.6).toInt()) || res > 0.1 * slope) return null
+        return Axis(n, origin, slope)
     }
 
     /** 화면에서 '배경과 다른 색을 가진 칸'이 가장 크게 모인 정사각형 영역을 찾는다. */
